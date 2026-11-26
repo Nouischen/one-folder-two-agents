@@ -59,6 +59,7 @@ sys.exit(0)
 
 class AiqCase(unittest.TestCase):
     def setUp(self):
+        self._fixture_connections = []
         self.tmp = Path(tempfile.mkdtemp(prefix="aiq-test-"))
         self.script = self.tmp / "aiq.py"
         shutil.copy(AIQ_SRC, self.script)
@@ -69,7 +70,27 @@ class AiqCase(unittest.TestCase):
         self.env.pop("AIQ_FAKE_WRITE", None)
 
     def tearDown(self):
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        for con in self._fixture_connections:
+            con.close()
+        root = self.tmp.resolve(strict=True)
+        if not root.name.startswith("aiq-test-"):
+            raise RuntimeError("Refusing to clean an unexpected test directory")
+
+        def remove_readonly(func, path, exc_info):
+            target = Path(path)
+            error = exc_info[1]
+            # Git objects on Windows are read-only. Retry only this fixture's
+            # regular file; all other cleanup failures remain visible.
+            if (IS_WIN and isinstance(error, PermissionError)
+                    and func is os.unlink and target.resolve().is_relative_to(root)
+                    and not target.is_symlink() and target.is_file()
+                    and not target.stat().st_mode & stat.S_IWRITE):
+                target.chmod(target.stat().st_mode | stat.S_IWRITE)
+                func(path)
+            else:
+                raise error
+
+        shutil.rmtree(root, onerror=remove_readonly)
 
     # ---- helpers ----
     def aiq(self, *args, env=None, cwd=None, timeout=120):
@@ -96,6 +117,7 @@ class AiqCase(unittest.TestCase):
     def db(self):
         con = sqlite3.connect(self.tmp / ".aiq" / "tasks.db")
         con.row_factory = sqlite3.Row
+        self._fixture_connections.append(con)
         return con
 
     def row(self, task_id):

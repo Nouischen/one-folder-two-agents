@@ -110,6 +110,16 @@ failed／needs_decision 重試前先檢查檔案與副作用，確認適合續�
 
 ## 6. 結果與選配 hook
 
+### 白袍方法包使用的精確呼叫
+
+`run --id ID` 只領取指定任務；不存在、尚不可執行或已被領取時回報，不改領其他工作。不得和 `--loop` 合用。
+
+`run --capture-metadata --model MODEL` 另存這一次的 stdout、stderr 和 `attempt-N.execution.json`。Claude 以 CLI 的 `system/init.model` 與結果事件，Codex 以本次工作室的 CLI stderr 啟動標頭核對模型；不採模型在正文裡的自稱。指定模型不符、身分未確認、CLI 回報錯誤或當次結果為空，都不標成 `done`。未加此選項的既有 `run` 行為保留。
+
+白袍的安裝、檢查與審查入口是 `whitecoat.py`，完整規格見 [安裝說明](whitecoat/INSTALL.md) 與 [方法](whitecoat/METHOD.md)。它只登記這一次跨家工作，不啟用通用 `aiq.py install` 的全工作室規則。
+
+### 通用清單的結果與選配 hook
+
 `show ID` 隨時讀結果；未接 hook 也能完整使用清單。`hook` 每次最多讀 5 件未讀終態摘要並標示已讀，其他結果留到下一次。錯誤時安靜 exit 0，不建立新資料庫。
 
 Hook 只按工作目錄篩選：**同資料夾下一個觸發它的對話**會收到，不保證回原本那個對話。已讀後可用 show 再查；不把 `delivered` 說成使用者已看過或精確一次送達。

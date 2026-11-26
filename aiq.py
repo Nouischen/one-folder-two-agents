@@ -16,10 +16,12 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack, closing
 import getpass
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -50,7 +52,7 @@ DEFAULT_TIMEOUT = 3600
 # - CLAUDECODE、CLAUDE_CODE_*、CLAUDE_PID：從 Claude Code 對話裡啟動時會被繼承，
 #   子 claude 看到會當成巢狀啟動而拒跑或接錯 session。訂閱登入用的 CLAUDE_CODE_OAUTH_TOKEN 保留。
 STRIP_PREFIXES = ("ANTHROPIC_", "CLAUDE_CODE_")
-STRIP_NAMES = {"OPENAI_API_KEY", "OPENAI_BASE_URL", "CLAUDECODE", "CLAUDE_PID"}
+STRIP_NAMES = {"OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY", "CLAUDECODE", "CLAUDE_PID"}
 KEEP_NAMES = {"CLAUDE_CODE_OAUTH_TOKEN"}
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -142,6 +144,8 @@ def say(a, text: str) -> None:  # 只在非 --json 模式印的進度訊息
 
 
 def open_db() -> sqlite3.Connection:
+    if (ROOT / ".whitecoat-install.lock").exists():
+        raise Usage("白袍方法正在安裝；先等安裝完成，不另啟動清單")
     AIQ_DIR.mkdir(exist_ok=True)
     TASKS_DIR.mkdir(exist_ok=True)
     con = sqlite3.connect(DB_PATH, timeout=5, isolation_level=None)  # 交易自己下 BEGIN
@@ -241,21 +245,21 @@ def dep_closure(con, ids) -> set[str]:
 
 
 def cmd_add(a) -> int:
-    con = open_db()
-    writes = [norm_scope(p) for p in a.write]
-    reads = [norm_scope(p) for p in a.read]
-    deps = list(dict.fromkeys(a.depends_on))
-    # 檢查與寫入必須在同一個交易裡：兩個對話同時登記同一個檔時，
-    # 「先查再寫」中間的空檔會讓雙方都查到沒衝突、然後都寫進去。
-    con.execute("BEGIN IMMEDIATE")
-    try:
-        rc = _add_locked(con, a, writes, reads, deps)
-        con.execute("COMMIT")
-    except BaseException:
-        if con.in_transaction:
-            con.execute("ROLLBACK")
-        raise
-    return rc
+    with closing(open_db()) as con:
+        writes = [norm_scope(p) for p in a.write]
+        reads = [norm_scope(p) for p in a.read]
+        deps = list(dict.fromkeys(a.depends_on))
+        # 檢查與寫入必須在同一個交易裡：兩個對話同時登記同一個檔時，
+        # 「先查再寫」中間的空檔會讓雙方都查到沒衝突、然後都寫進去。
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            rc = _add_locked(con, a, writes, reads, deps)
+            con.execute("COMMIT")
+        except BaseException:
+            if con.in_transaction:
+                con.execute("ROLLBACK")
+            raise
+        return rc
 
 
 def _add_locked(con, a, writes: list[str], reads: list[str], deps: list[str]) -> int:
@@ -368,19 +372,19 @@ def claim_one(con, worker: str, lease_seconds: int, only_id: str | None = None) 
         raise
 
 def cmd_claim(a) -> int:
-    con = open_db()
-    recovered = recover_expired(con)
-    row = claim_one(con, a.worker, a.lease_seconds, a.id)
-    claimed = task_dict(row, include_token=True) if row is not None else None
-    if claimed is not None:
-        claimed["instructions"] = build_prompt(row, background=False)
-    if a.json:
-        print(dumps({"claimed": claimed, "recovered": recovered}))
+    with closing(open_db()) as con:
+        recovered = recover_expired(con)
+        row = claim_one(con, a.worker, a.lease_seconds, a.id)
+        claimed = task_dict(row, include_token=True) if row is not None else None
+        if claimed is not None:
+            claimed["instructions"] = build_prompt(row, background=False)
+        if a.json:
+            print(dumps({"claimed": claimed, "recovered": recovered}))
+            return 0
+        for task_id in recovered:
+            print(f"回收了 {task_id}")
+        print("沒有可搶的" if claimed is None else json.dumps(claimed, ensure_ascii=False, indent=2))
         return 0
-    for task_id in recovered:
-        print(f"回收了 {task_id}")
-    print("沒有可搶的" if claimed is None else json.dumps(claimed, ensure_ascii=False, indent=2))
-    return 0
 
 
 # ---------------------------------------------------------------- run
@@ -447,22 +451,111 @@ def build_prompt(task: sqlite3.Row, background: bool = True) -> str:
 
 
 def build_argv(engine: str, exe: str, task_id: str, prompt: str, allow_all: bool,
-               model: str | None = None) -> list[str]:
+               model: str | None = None, capture_metadata: bool = False) -> list[str]:
     """組子行程命令列。prompt 全文永遠先寫在 .aiq/tasks/<id>/prompt.md；命令列只在兩種情況改放一行
     「請先讀那個檔」：prompt 超過 PROMPT_INLINE_LIMIT，或 exe 是 Windows 的 .cmd/.bat 殼（npm 裝的
     claude、codex 都是）——那層 cmd.exe 會把參數在第一個換行截斷、展開 %VAR%，多行 prompt 直接被吃掉。
     model 不給就用各 CLI 自己的預設（使用者的設定檔）。"""
     text = prompt
-    if len(prompt) > PROMPT_INLINE_LIMIT or exe.lower().endswith((".cmd", ".bat")):
+    if capture_metadata or len(prompt) > PROMPT_INLINE_LIMIT or exe.lower().endswith((".cmd", ".bat")):
         text = (f"Read the UTF-8 file .aiq/tasks/{task_id}/prompt.md first, "
                 "then follow the instructions in it exactly.")
     if engine == "claude":
         perm = ["--dangerously-skip-permissions"] if allow_all else ["--permission-mode", "acceptEdits"]
         pick = ["--model", model] if model else []
-        return [exe, "-p", text, "--output-format", "text", *perm, *pick]
+        output = ["--output-format", "stream-json", "--verbose"] if capture_metadata else ["--output-format", "text"]
+        return [exe, "-p", text, *output, *perm, *pick]
     perm = ["--dangerously-bypass-approvals-and-sandbox"] if allow_all else ["--sandbox", "workspace-write"]
     pick = ["-m", model] if model else []
     return [exe, "exec", "--skip-git-repo-check", *perm, *pick, text]
+
+
+def valid_model(value: str) -> bool:
+    """Keep model identifiers out of the Windows batch shell grammar."""
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}", value) is not None
+
+
+def execution_metadata(engine: str, requested: str, stdout: str, stderr: str) -> dict:
+    """Only CLI envelopes/startup headers count; never parse the model's prose."""
+    actual = None
+    evidence = None
+    session = None
+    reported_error = False
+    if engine == "claude":
+        events = []
+        for line in stdout.splitlines():
+            try:
+                event = json.loads(line)
+            except (ValueError, TypeError):
+                continue
+            if isinstance(event, dict):
+                events.append(event)
+        starts = [e for e in events if e.get("type") == "system" and e.get("subtype") == "init"]
+        if len(starts) == 1:
+            start = starts[0]
+            session = start.get("session_id")
+            candidate = start.get("model")
+            if isinstance(session, str) and session and valid_model(candidate):
+                actual, evidence = candidate, "claude.stdout.system/init.model"
+                messages = [e for e in events if e.get("type") == "assistant"
+                            and not e.get("parent_tool_use_id")]
+                for event in messages:
+                    model = (event.get("message") or {}).get("model") if isinstance(event.get("message"), dict) else None
+                    if model and model != actual:
+                        actual, evidence = None, None
+                results = [e for e in events if e.get("type") == "result"
+                           and e.get("session_id") == session]
+                if not results or results[-1].get("subtype") != "success" or results[-1].get("is_error") is not False:
+                    reported_error = True
+        if any(e.get("type") == "result" and e.get("is_error") is True for e in events):
+            reported_error = True
+    elif engine == "codex":
+        # JSONL versions without a model field cannot prove it. The ordinary CLI
+        # writes its startup metadata to stderr, separately from final stdout.
+        clean = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", stderr).replace("\r\n", "\n").lstrip("\n")
+        # Some CLI versions print these startup diagnostics before the header.
+        # Strip only known preambles, never arbitrary text or a later model reply.
+        preamble = clean.splitlines(keepends=True)
+        while preamble and (preamble[0].strip() == "Reading additional input from stdin..."
+                            or re.fullmatch(r"\d{4}-\d{2}-\d{2}T\S+ ERROR codex_models_manager::cache: failed to load models cache: [^\n]*\n?", preamble[0])):
+            preamble.pop(0)
+        clean = "".join(preamble)
+        match = re.match(r"\AOpenAI Codex v[^\n]+\n-{3,}\n(.*?)\n-{3,}(?:\n|$)", clean, re.S)
+        if match:
+            fields = {}
+            duplicate = False
+            for line in match.group(1).splitlines():
+                key, sep, value = line.partition(": ")
+                if sep:
+                    duplicate |= key in fields
+                    fields[key] = value.strip()
+            try:
+                same_root = Path(fields.get("workdir", "")).resolve() == ROOT.resolve()
+            except (OSError, ValueError):
+                same_root = False
+            candidate = fields.get("model")
+            session = fields.get("session id")
+            if (not duplicate and same_root and fields.get("provider") == "openai"
+                    and isinstance(session, str) and re.fullmatch(r"[A-Za-z0-9-]{8,128}", session)
+                    and valid_model(candidate)):
+                actual, evidence = candidate, "codex.stderr.startup.model"
+    verified = actual is not None and actual == requested
+    limitation = None
+    if actual is None:
+        limitation = "CLI 沒有可辨識的當次模型 metadata；不能用指定參數或模型自述代替證據"
+    elif not verified:
+        limitation = "CLI 回報的模型與指定名稱不一致；不猜別名、不自動換模型"
+    if reported_error:
+        limitation = "CLI 結構化結果未確認成功；請查本次輸出"
+    return {"requested_model": requested, "actual_model": actual, "model_verified": verified,
+            "model_evidence": evidence, "session_id": session, "reported_error": reported_error,
+            "limitation": limitation}
+
+
+def read_execution_output(path: Path, limit: int = 16 * 1024 * 1024) -> str:
+    if path.stat().st_size > limit:
+        raise Usage("當次 CLI 輸出過大，無法安全解析模型紀錄；請人工檢查")
+    return path.read_text(encoding="utf-8", errors="strict")
 
 
 def git_status() -> set[str] | None:
@@ -531,8 +624,8 @@ def strays(before: set[str] | None, after: set[str] | None, write_scope: list[st
 
 def kill_tree(proc: subprocess.Popen) -> None:
     """Stop the process tree, or retain running ownership if termination is uncertain."""
-    if proc.poll() is not None:
-        return
+    if os.name == "nt" and proc.poll() is not None:
+        raise Usage("主行程已退出，無法確認其子行程樹已停止，保留 running 占用")
     if os.name == "nt":
         try:
             result = subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], stdin=subprocess.DEVNULL,
@@ -574,7 +667,8 @@ def peer_write_scopes(con, task_id: str, started_iso: str) -> list[str]:
 
 
 def finalize(con, row: sqlite3.Row, engine: str, rc: int, before: set[str] | None,
-             started_iso: str, before_hashes: dict[str, str] | None = None) -> tuple[str, str]:
+             started_iso: str, before_hashes: dict[str, str] | None = None,
+             execution: dict | None = None) -> tuple[str, str]:
     """子行程結束後判定 done / needs_decision，並寫回資料庫。"""
     task_id = row["id"]
     tdir = task_dir(task_id)
@@ -585,6 +679,9 @@ def finalize(con, row: sqlite3.Row, engine: str, rc: int, before: set[str] | Non
     else:
         status = "needs_decision"
         result = f"引擎未成功完成或沒有非空結果檔（exit code {rc}，輸出見 {rel(tdir / 'engine.log')}）"
+    if execution and (not execution["model_verified"] or execution["reported_error"]):
+        status = "needs_decision"
+        result += "\n" + (execution["limitation"] or "模型紀錄未通過檢查")
     allowed = json.loads(row["write_scope"]) + peer_write_scopes(con, task_id, started_iso)
     after = git_status()
     bad = strays(before, after, allowed, before_hashes)
@@ -608,94 +705,150 @@ def finalize(con, row: sqlite3.Row, engine: str, rc: int, before: set[str] | Non
 
 def run_once(a) -> str:
     """做一件。回傳 empty / no-engine / dry-run / timeout / done / needs_decision。"""
-    con = open_db()
-    recovered = recover_expired(con)
-    for task_id in recovered:
-        say(a, f"回收了 {task_id}")
-    row = claim_one(con, a.worker, a.timeout_seconds + 60)  # 記錄期限；不靠時間自動交接
-    if row is None:
-        out(a, {"claimed": None, "recovered": recovered}, "沒有可搶的")
-        return "empty"
-    task_id = row["id"]
-    found = find_engines()
-    engine = pick_engine(con, row, found, a.engine)
-    if engine is None:
-        requeue_task(con, row)
-        msg = ("這台電腦沒有 claude 也沒有 codex" if not any(found.values())
-               else f"這台電腦沒有 {row['engine']}，任務已放回佇列")
-        out(a, {"id": task_id, "status": "queued", "error": "no_engine", "message": msg}, msg)
-        return "no-engine"
-    tdir = task_dir(task_id)
-    tdir.mkdir(parents=True, exist_ok=True)
-    prompt = build_prompt(row)
-    (tdir / "prompt.md").write_text(prompt, encoding="utf-8")
-    argv = build_argv(engine, found[engine], task_id, prompt, a.allow_all, a.model)
-    env, removed = child_env()
-    stripped = not any(is_stripped(k) for k in env)
-    if a.dry_run:
-        requeue_task(con, row)
-        info = {"id": task_id, "engine": engine, "command": argv, "cwd": str(ROOT), "stripped": stripped,
-                "removed_env": removed, "prompt_file": rel(tdir / "prompt.md"), "status": "queued"}
-        out(a, info, "\n".join([
-            f"dry-run：不啟動引擎，任務 {task_id} 已放回佇列",
-            f"command: {subprocess.list2cmdline(argv)}", f"cwd: {ROOT}",
-            f"stripped: {str(stripped).lower()}", f"removed_env: {', '.join(removed) or '(none)'}",
-            f"prompt: {info['prompt_file']}"]))
-        return "dry-run"
-    result_path = tdir / "result.md"
-    if result_path.exists():
-        result_path.unlink()  # 舊結果不算數，免得引擎秒退還被判 done
-    log_path = tdir / "engine.log"
-    before = git_status()
-    before_hashes = dirty_hashes(before)
-    if before is None:
-        say(a, "提醒：這個資料夾不是 git repo，做完不會檢查引擎有沒有改到範圍外的檔。"
-               "要這層保護，先在這個資料夾 git init。")
-    started_iso = iso(utcnow())
-    say(a, f"{task_id} 交給 {engine}（attempt {row['attempt']}），引擎輸出寫在 {rel(log_path)}")
-    started = time.monotonic()
-    popen_kw: dict = {"cwd": str(ROOT), "env": env, "stdin": subprocess.DEVNULL, "stderr": subprocess.STDOUT}
-    if os.name == "nt":
-        popen_kw["creationflags"] = NO_WINDOW
-    else:
-        popen_kw["start_new_session"] = True
-    with log_path.open("ab") as log:
-        log.write(f"=== {iso(utcnow())} attempt {row['attempt']} {engine}: "
-                  f"{subprocess.list2cmdline(argv)}\n".encode("utf-8"))
-        log.flush()
-        try:
-            proc = subprocess.Popen(argv, stdout=log, **popen_kw)
-        except OSError as exc:
+    with closing(open_db()) as con:
+        recovered = recover_expired(con)
+        for task_id in recovered:
+            say(a, f"回收了 {task_id}")
+        row = claim_one(con, a.worker, a.timeout_seconds + 60, getattr(a, "id", None))  # 記錄期限；不靠時間自動交接
+        if row is None:
+            if getattr(a, "id", None):
+                out(a, {"id": a.id, "claimed": None, "status": "blocked", "error": "not_claimable"},
+                    f"{a.id} 不存在、已被領取或尚不可執行；沒有改領其他任務")
+                return "not-claimable"
+            out(a, {"claimed": None, "recovered": recovered}, "沒有可搶的")
+            return "empty"
+        task_id = row["id"]
+        found = find_engines()
+        engine = pick_engine(con, row, found, a.engine)
+        if engine is None:
             requeue_task(con, row)
-            raise Usage(f"啟動 {engine} 失敗：{exc}") from exc
-        try:
-            rc = proc.wait(timeout=a.timeout_seconds)
-        except subprocess.TimeoutExpired:
-            kill_tree(proc)
-            con.execute("UPDATE tasks SET status='needs_decision', result=?, finished_at=?, delivered=0, "
-                        "lease_owner=NULL, lease_until=NULL, claim_token=NULL WHERE id=? AND claim_token=?",
-                        ("執行逾時，子行程已停止；先讀進度與現有檔案，確認可續作再 requeue", iso(utcnow()), task_id, row["claim_token"]))
-            out(a, {"id": task_id, "status": "needs_decision", "error": "timeout", "engine": engine},
-                f"{task_id} 逾時（{a.timeout_seconds}s），已停止子行程，進度保留；檢查後再續作")
-            return "timeout"
-        except KeyboardInterrupt:
-            kill_tree(proc)
-            say(a, f"中斷：{task_id} 子行程已停止；讀進度後以 requeue --stopped --attempt {row['attempt']} 接手")
-            raise
-    elapsed = round(time.monotonic() - started, 1)
-    status, result = finalize(con, row, engine, rc, before, started_iso, before_hashes)
-    out(a, {"id": task_id, "status": status, "engine": engine, "rc": rc, "seconds": elapsed, "result": result},
-        f"{task_id} → {status}（{engine}，rc={rc}，{elapsed}s）\n{result[:RESULT_PREVIEW]}")
-    return status
+            msg = ("這台電腦沒有 claude 也沒有 codex" if not any(found.values())
+                   else f"這台電腦沒有 {row['engine']}，任務已放回佇列")
+            out(a, {"id": task_id, "status": "queued", "error": "no_engine", "message": msg}, msg)
+            return "no-engine"
+        tdir = task_dir(task_id)
+        tdir.mkdir(parents=True, exist_ok=True)
+        prompt = build_prompt(row)
+        (tdir / "prompt.md").write_text(prompt, encoding="utf-8")
+        capture = getattr(a, "capture_metadata", False)
+        argv = build_argv(engine, found[engine], task_id, prompt, a.allow_all, a.model, capture)
+        env, removed = child_env()
+        stripped = not any(is_stripped(k) for k in env)
+        if a.dry_run:
+            requeue_task(con, row)
+            info = {"id": task_id, "engine": engine, "command": argv, "cwd": str(ROOT), "stripped": stripped,
+                    "removed_env": removed, "prompt_file": rel(tdir / "prompt.md"), "status": "queued"}
+            out(a, info, "\n".join([
+                f"dry-run：不啟動引擎，任務 {task_id} 已放回佇列",
+                f"command: {subprocess.list2cmdline(argv)}", f"cwd: {ROOT}",
+                f"stripped: {str(stripped).lower()}", f"removed_env: {', '.join(removed) or '(none)'}",
+                f"prompt: {info['prompt_file']}"]))
+            return "dry-run"
+        result_path = tdir / "result.md"
+        if result_path.exists():
+            result_path.unlink()  # 舊結果不算數，免得引擎秒退還被判 done
+        log_path = tdir / "engine.log"
+        before = git_status()
+        before_hashes = dirty_hashes(before)
+        if before is None:
+            say(a, "提醒：這個資料夾不是 git repo，做完不會檢查引擎有沒有改到範圍外的檔。"
+                   "要這層保護，先在這個資料夾 git init。")
+        started_iso = iso(utcnow())
+        say(a, f"{task_id} 交給 {engine}（attempt {row['attempt']}），引擎輸出寫在 {rel(log_path)}")
+        started = time.monotonic()
+        popen_kw: dict = {"cwd": str(ROOT), "env": env, "stdin": subprocess.DEVNULL, "stderr": subprocess.STDOUT}
+        if os.name == "nt":
+            popen_kw["creationflags"] = NO_WINDOW
+        else:
+            popen_kw["start_new_session"] = True
+        execution = None
+        execution_path = tdir / f"attempt-{row['attempt']}.execution.json"
+        stdout_path = tdir / f"attempt-{row['attempt']}.stdout"
+        stderr_path = tdir / f"attempt-{row['attempt']}.stderr"
+
+        def record(stopped, exit_code, metadata=None):
+            if not capture:
+                return
+            payload = {"task_id": task_id, "attempt": row["attempt"], "engine": engine,
+                       "requested_model": a.model, "actual_model": None, "model_verified": False,
+                       "process_stopped": stopped, "rc": exit_code, "started_at": started_iso,
+                       "stdout_file": rel(stdout_path), "stderr_file": rel(stderr_path)}
+            if metadata:
+                payload.update(metadata)
+            execution_path.write_text(dumps(payload), encoding="utf-8")
+
+        with ExitStack() as stack:
+            log = stack.enter_context(log_path.open("ab"))
+            log.write(f"=== {iso(utcnow())} attempt {row['attempt']} {engine}: "
+                      f"{subprocess.list2cmdline(argv)}\n".encode("utf-8"))
+            log.flush()
+            stdout_file = stack.enter_context(stdout_path.open("xb")) if capture else log
+            if capture:
+                popen_kw["stderr"] = stack.enter_context(stderr_path.open("xb"))
+            try:
+                proc = subprocess.Popen(argv, stdout=stdout_file, **popen_kw)
+            except OSError as exc:
+                record(True, None)
+                requeue_task(con, row)
+                raise Usage(f"啟動 {engine} 失敗：{exc}") from exc
+            record(False, None)
+            try:
+                rc = proc.wait(timeout=a.timeout_seconds)
+            except subprocess.TimeoutExpired:
+                try:
+                    kill_tree(proc)
+                except Usage:
+                    record(False, None)
+                    raise
+                record(True, proc.returncode)
+                con.execute("UPDATE tasks SET status='needs_decision', result=?, finished_at=?, delivered=0, "
+                            "lease_owner=NULL, lease_until=NULL, claim_token=NULL WHERE id=? AND claim_token=?",
+                            ("執行逾時，子行程已停止；先讀進度與現有檔案，確認可續作再 requeue", iso(utcnow()), task_id, row["claim_token"]))
+                out(a, {"id": task_id, "status": "needs_decision", "error": "timeout", "engine": engine,
+                        "process_stopped": True},
+                    f"{task_id} 逾時（{a.timeout_seconds}s），已停止子行程，進度保留；檢查後再續作")
+                return "timeout"
+            except KeyboardInterrupt:
+                try:
+                    kill_tree(proc)
+                except Usage:
+                    record(False, None)
+                    raise
+                record(True, proc.returncode)
+                say(a, f"中斷：{task_id} 子行程已停止；讀進度後以 requeue --stopped --attempt {row['attempt']} 接手")
+                raise
+        if capture:
+            try:
+                execution = execution_metadata(engine, a.model, read_execution_output(stdout_path),
+                                               read_execution_output(stderr_path))
+            except (OSError, UnicodeError, Usage) as exc:
+                execution = {"requested_model": a.model, "actual_model": None, "model_verified": False,
+                             "model_evidence": None, "reported_error": True, "limitation": str(exc)}
+            record(True, rc, execution)
+        elapsed = round(time.monotonic() - started, 1)
+        status, result = finalize(con, row, engine, rc, before, started_iso, before_hashes, execution)
+        info = {"id": task_id, "attempt": row["attempt"], "status": status, "engine": engine, "rc": rc, "seconds": elapsed,
+                "result": result, "process_stopped": True}
+        if execution:
+            info.update(execution)
+            info["metadata_file"] = rel(execution_path)
+        out(a, info, f"{task_id} → {status}（{engine}，rc={rc}，{elapsed}s）\n{result[:RESULT_PREVIEW]}")
+        return status
 
 
 def cmd_run(a) -> int:
     if a.timeout_seconds <= 0:
         raise Usage("timeout-seconds 必須大於 0")
+    if getattr(a, "id", None) and a.loop:
+        raise Usage("--id 與 --loop 不能同時使用")
+    if a.model and not valid_model(a.model):
+        raise Usage("模型名稱含有不支援的字元")
+    if getattr(a, "capture_metadata", False) and (not getattr(a, "id", None) or not a.model or a.allow_all):
+        raise Usage("--capture-metadata 必須指定 --id、--model，且不能使用 --allow-all")
     while True:
         outcome = run_once(a)
         if not a.loop or outcome != "done":
-            return 0
+            return 2 if outcome == "not-claimable" else 0
 
 
 # ---------------------------------------------------------------- hook / status / done / fail / requeue
@@ -739,120 +892,120 @@ def cmd_hook(a) -> int:
 
 
 def cmd_status(a) -> int:
-    con = open_db()
-    rows = con.execute("SELECT * FROM tasks ORDER BY created_at, id").fetchall()
-    counts = {s: 0 for s in STATUSES}
-    for r in rows:
-        counts[r["status"]] = counts.get(r["status"], 0) + 1
-    if a.json:
-        print(dumps({"counts": counts, "tasks": [task_dict(r) for r in rows]}))
+    with closing(open_db()) as con:
+        rows = con.execute("SELECT * FROM tasks ORDER BY created_at, id").fetchall()
+        counts = {s: 0 for s in STATUSES}
+        for r in rows:
+            counts[r["status"]] = counts.get(r["status"], 0) + 1
+        if a.json:
+            print(dumps({"counts": counts, "tasks": [task_dict(r) for r in rows]}))
+            return 0
+        print("  ".join(f"{k}={v}" for k, v in counts.items()))
+        for r in rows:
+            used = f"→{r['engine_used']}" if r["engine_used"] and r["engine_used"] != r["engine"] else ""
+            print(f"{r['id']}  {r['status']:<14}  {r['engine'] + used:<13}  {r['title']}")
+            print(f"  寫：{', '.join(json.loads(r['write_scope'])) or '(無)'}  讀：{', '.join(json.loads(r['read_scope'])) or '(無)'}")
+            if r["status"] == "running":
+                print(f"  持有人：{r['lease_owner']}  第 {r['attempt']} 次；確認停手前不會自動轉交")
         return 0
-    print("  ".join(f"{k}={v}" for k, v in counts.items()))
-    for r in rows:
-        used = f"→{r['engine_used']}" if r["engine_used"] and r["engine_used"] != r["engine"] else ""
-        print(f"{r['id']}  {r['status']:<14}  {r['engine'] + used:<13}  {r['title']}")
-        print(f"  寫：{', '.join(json.loads(r['write_scope'])) or '(無)'}  讀：{', '.join(json.loads(r['read_scope'])) or '(無)'}")
-        if r["status"] == "running":
-            print(f"  持有人：{r['lease_owner']}  第 {r['attempt']} 次；確認停手前不會自動轉交")
-    return 0
 
 
 def cmd_finish(a) -> int:
     """Only this attempt's holder may finish; interactive work also gets a Git check."""
-    con = open_db()
-    con.execute("BEGIN IMMEDIATE")
-    row = owned(con, a.id, a.token)
-    if not a.result.strip():
-        raise Usage("結果摘要不能是空白")
-    status = "done" if a.cmd == "done" else "failed"
-    baseline = json.loads(row["before_state"] or "{}")
-    before = set(baseline["paths"]) if baseline.get("paths") is not None else None
-    allowed = json.loads(row["write_scope"]) + peer_write_scopes(con, a.id, row["started_at"] or iso(utcnow()))
-    after = git_status()
-    bad = strays(before, after, allowed, baseline.get("hashes"))
-    result = a.result
-    if before is not None and after is None:
-        status = "needs_decision"
-        result += "\nGit 事後檢查失敗，請先檢查檔案再結案"
-    elif bad:
-        status = "needs_decision"
-        result += "\n越界改動：" + "、".join(bad) + "，請檢查"
-    elif before is None:
-        result += "\n（沒有 Git 基準，未做越界檢查）"
-    (task_dir(a.id) / "result.md").write_text(result, encoding="utf-8")
-    con.execute("UPDATE tasks SET status=?, result=?, finished_at=?, delivered=0, lease_owner=NULL, "
-                "lease_until=NULL, claim_token=NULL, engine_used=COALESCE(?, engine_used) WHERE id=?",
-                (status, result, iso(utcnow()), a.by, a.id))
-    con.execute("COMMIT")
-    out(a, {"ok": True, "id": a.id, "status": status, "result": result}, f"{a.id} → {status}")
-    return 0
+    with closing(open_db()) as con:
+        con.execute("BEGIN IMMEDIATE")
+        row = owned(con, a.id, a.token)
+        if not a.result.strip():
+            raise Usage("結果摘要不能是空白")
+        status = "done" if a.cmd == "done" else "failed"
+        baseline = json.loads(row["before_state"] or "{}")
+        before = set(baseline["paths"]) if baseline.get("paths") is not None else None
+        allowed = json.loads(row["write_scope"]) + peer_write_scopes(con, a.id, row["started_at"] or iso(utcnow()))
+        after = git_status()
+        bad = strays(before, after, allowed, baseline.get("hashes"))
+        result = a.result
+        if before is not None and after is None:
+            status = "needs_decision"
+            result += "\nGit 事後檢查失敗，請先檢查檔案再結案"
+        elif bad:
+            status = "needs_decision"
+            result += "\n越界改動：" + "、".join(bad) + "，請檢查"
+        elif before is None:
+            result += "\n（沒有 Git 基準，未做越界檢查）"
+        (task_dir(a.id) / "result.md").write_text(result, encoding="utf-8")
+        con.execute("UPDATE tasks SET status=?, result=?, finished_at=?, delivered=0, lease_owner=NULL, "
+                    "lease_until=NULL, claim_token=NULL, engine_used=COALESCE(?, engine_used) WHERE id=?",
+                    (status, result, iso(utcnow()), a.by, a.id))
+        con.execute("COMMIT")
+        out(a, {"ok": True, "id": a.id, "status": status, "result": result}, f"{a.id} → {status}")
+        return 0
 
 def cmd_show(a) -> int:
     """把一件任務的完整內容與結果再印一次；hook 送過之後也還讀得到。"""
-    con = open_db()
-    row = fetch(con, a.id)
-    if row is None:
-        raise Usage(f"沒有這件任務：{a.id}")
-    d = task_dict(row)
-    if a.json:
-        print(dumps(d))
+    with closing(open_db()) as con:
+        row = fetch(con, a.id)
+        if row is None:
+            raise Usage(f"沒有這件任務：{a.id}")
+        d = task_dict(row)
+        if a.json:
+            print(dumps(d))
+            return 0
+        print(f"{d['id']}  {d['status']}  engine={d['engine']}"
+              f"{'→' + d['engine_used'] if d['engine_used'] else ''}")
+        print(f"標題：{d['title']}")
+        print(f"會改的檔：{'、'.join(d['write_scope']) or '(無)'}")
+        if d["read_scope"]:
+            print(f"會讀的檔：{'、'.join(d['read_scope'])}")
+        print(f"要做什麼：{d['prompt']}")
+        print("結果：\n" + (d["result"] or "(還沒有結果)"))
         return 0
-    print(f"{d['id']}  {d['status']}  engine={d['engine']}"
-          f"{'→' + d['engine_used'] if d['engine_used'] else ''}")
-    print(f"標題：{d['title']}")
-    print(f"會改的檔：{'、'.join(d['write_scope']) or '(無)'}")
-    if d["read_scope"]:
-        print(f"會讀的檔：{'、'.join(d['read_scope'])}")
-    print(f"要做什麼：{d['prompt']}")
-    print("結果：\n" + (d["result"] or "(還沒有結果)"))
-    return 0
 
 
 def cmd_requeue(a) -> int:
-    con = open_db()
-    con.execute("BEGIN IMMEDIATE")
-    row = fetch(con, a.id)
-    if row is None:
-        raise Usage(f"沒有這件任務：{a.id}")
-    if row["status"] == "running":
-        if not a.stopped or a.attempt != row["attempt"]:
-            raise Usage("先確認舊對話／引擎已停止，再帶 --stopped --attempt <目前次數>；時間經過不能證明停手")
-    elif row["status"] not in ("needs_decision", "failed"):
-        raise Usage(f"{a.id} 目前是 {row['status']}，只有 needs_decision 或 failed 能直接 requeue")
-    bad = scope_conflicts(con, row)
-    if bad:
-        raise Usage("範圍衝突，先等這些任務完成：" + "、".join(bad))
-    con.execute("UPDATE tasks SET status='queued', lease_owner=NULL, lease_until=NULL, claim_token=NULL, finished_at=NULL "
-                "WHERE id=?", (a.id,))
-    con.execute("COMMIT")
-    out(a, {"ok": True, "id": a.id, "status": "queued"}, f"{a.id} → queued")
-    return 0
+    with closing(open_db()) as con:
+        con.execute("BEGIN IMMEDIATE")
+        row = fetch(con, a.id)
+        if row is None:
+            raise Usage(f"沒有這件任務：{a.id}")
+        if row["status"] == "running":
+            if not a.stopped or a.attempt != row["attempt"]:
+                raise Usage("先確認舊對話／引擎已停止，再帶 --stopped --attempt <目前次數>；時間經過不能證明停手")
+        elif row["status"] not in ("needs_decision", "failed"):
+            raise Usage(f"{a.id} 目前是 {row['status']}，只有 needs_decision 或 failed 能直接 requeue")
+        bad = scope_conflicts(con, row)
+        if bad:
+            raise Usage("範圍衝突，先等這些任務完成：" + "、".join(bad))
+        con.execute("UPDATE tasks SET status='queued', lease_owner=NULL, lease_until=NULL, claim_token=NULL, finished_at=NULL "
+                    "WHERE id=?", (a.id,))
+        con.execute("COMMIT")
+        out(a, {"ok": True, "id": a.id, "status": "queued"}, f"{a.id} → queued")
+        return 0
 
 
 def cmd_checkpoint(a) -> int:
-    con = open_db()
-    con.execute("BEGIN IMMEDIATE")
-    row = owned(con, a.id, a.token)
-    checkpoint = {"goal": row["prompt"], "done": a.done, "remaining": a.remaining, "notes": a.notes}
-    path = task_dir(a.id) / "checkpoint.json"
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(dumps(checkpoint), encoding="utf-8")
-    tmp.replace(path)
-    if a.cmd == "release":
-        requeue_task(con, row)
-    con.execute("COMMIT")
-    out(a, {"ok": True, "id": a.id, "checkpoint": checkpoint}, "進度已保存" + ("，已交回清單；請停止修改" if a.cmd == "release" else ""))
-    return 0
+    with closing(open_db()) as con:
+        con.execute("BEGIN IMMEDIATE")
+        row = owned(con, a.id, a.token)
+        checkpoint = {"goal": row["prompt"], "done": a.done, "remaining": a.remaining, "notes": a.notes}
+        path = task_dir(a.id) / "checkpoint.json"
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(dumps(checkpoint), encoding="utf-8")
+        tmp.replace(path)
+        if a.cmd == "release":
+            requeue_task(con, row)
+        con.execute("COMMIT")
+        out(a, {"ok": True, "id": a.id, "checkpoint": checkpoint}, "進度已保存" + ("，已交回清單；請停止修改" if a.cmd == "release" else ""))
+        return 0
 
 
 def cmd_cancel(a) -> int:
-    con = open_db()
-    cur = con.execute("UPDATE tasks SET status='failed', result=?, finished_at=?, delivered=0 WHERE id=? AND status='queued'",
-                      (a.result, iso(utcnow()), a.id))
-    if cur.rowcount != 1:
-        raise Usage("cancel 只能取消尚未領取的 queued 任務；不能中斷其他持有人")
-    out(a, {"ok": True, "id": a.id, "status": "failed"}, "已取消尚未開始的任務")
-    return 0
+    with closing(open_db()) as con:
+        cur = con.execute("UPDATE tasks SET status='failed', result=?, finished_at=?, delivered=0 WHERE id=? AND status='queued'",
+                          (a.result, iso(utcnow()), a.id))
+        if cur.rowcount != 1:
+            raise Usage("cancel 只能取消尚未領取的 queued 任務；不能中斷其他持有人")
+        out(a, {"ok": True, "id": a.id, "status": "failed"}, "已取消尚未開始的任務")
+        return 0
 
 
 # ---------------------------------------------------------------- 命令列
@@ -956,6 +1109,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--lease-seconds", type=int, default=DEFAULT_LEASE)
     sp.add_argument("--id", help="只搶這一件（不給就搶最早那件可做的）")
     sp = add_cmd("run", cmd_run, "搶一件並交給引擎做")
+    sp.add_argument("--id", help="只執行這一件；不能與 --loop 同用，不會改領其他任務")
+    sp.add_argument("--capture-metadata", action="store_true", help="記錄當次 CLI 模型證據；需要 --id 與 --model")
     sp.add_argument("--worker", default=DEFAULT_WORKER, help="搶單者名字")
     sp.add_argument("--timeout-seconds", type=int, default=DEFAULT_TIMEOUT)
     sp.add_argument("--dry-run", action="store_true", help="只印出將要執行的指令，不啟動")

@@ -21,6 +21,18 @@
 | 換模型接手，進度怎麼傳、要不要寫交接手冊 | §4 |
 | 額度快用完，怎麼自動換另一邊 | §5 |
 
+## 白袍 AI 結業課：讓你的 AI 找另一家一起做
+
+想在原對話裡請另一家 AI 檢查文章，可以使用新增的白袍方法包：
+
+- [安裝與檢查](whitecoat/INSTALL.md)：讓 AI 安裝到原本的工作室，保留個人資料與前課成果
+- [三則可直接貼 LINE 的教材](whitecoat/LINE.md)
+- [兩家 AI 共用的方法](whitecoat/METHOD.md)與[實測範圍](whitecoat/README.md)
+
+這個入口使用 `whitecoat.py` 搭配 `aiq.py`，只替本次協作登記工作。入口 AI 先留下自己的判斷，再實際呼叫另一家、等結果回來，在原對話並列兩份意見；由醫師決定後，入口 AI 才改稿。它沒有常駐推播或自動切換訂閱的服務。
+
+白袍課程請用上方安裝入口；下方保留通用清單的安裝方式及原設計筆記。
+
 ## 先安裝公開的最小版
 
 [逐步教學與一鍵複製安裝說明](https://one-folder-two-agents.pages.dev)
@@ -40,7 +52,7 @@
 
 本次修正讓互動工作不再因固定租約到期被搶走；每次領取有獨立憑證，舊對話不能替新一輪結案；重排與領取都重查衝突。`install` 會把完整規則寫進 AIQ.md／CLAUDE.md／AGENTS.md 的標記區段，重跑保留其他個人規則及既有任務。
 
-目前有 35 個自動化測試，使用暫存工作區與假引擎檢查安裝、升級、四行程搶單、交接、舊憑證、越界與逾時。它們不代表每個 CLI／App 或 macOS 都已實測。Windows 已測；macOS 尚未實機驗證。
+原有 35 個自動化測試，使用暫存工作區與假引擎檢查安裝、升級、四行程搶單、交接、舊憑證、越界與逾時；新增的白袍測試也會隨完整測試指令執行。這些測試不代表每個 CLI／App 或 macOS 都已實測。Windows 已測；macOS 尚未實機驗證。白袍包的真引擎實測範圍另見 [whitecoat/README.md](whitecoat/README.md)。
 
 幾個實際限制：
 
@@ -212,4 +224,4 @@ Design notes, not software. I run a local, subscription-only task platform on my
 
 ## 授權
 
-文字採 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/deed.zh-hant)：可以轉載、改寫、拿去教，註明出處就好。程式（`aiq.py` 與 `tests/`）採 MIT，細節在 `LICENSE`。
+文字採 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/deed.zh-hant)：可以轉載、改寫、拿去教，註明出處就好。程式（`aiq.py`、`whitecoat.py` 與 `tests/`）採 MIT，細節在 `LICENSE`。
