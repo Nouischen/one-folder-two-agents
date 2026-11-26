@@ -191,6 +191,22 @@ class ReviewTests(WhitecoatCase):
         self.assertEqual(self.row(added["id"])["status"], "running")
         self.assertFalse(list((self.root / ".aiq/tasks").glob("*/seen_args.json")))
 
+    def test_explicit_exchange_material_is_frozen_without_reading_unlisted_opinion(self):
+        exchange = "第一輪搭檔：請調整順序。入口回應：採納。修訂稿：先列問題，再整理報告。\n"
+        (self.root / "exchange.md").write_text(exchange, encoding="utf-8")
+        (self.root / "request.txt").write_text("請核對本輪交換內容與修訂稿，不要再做首輪獨立挑句。", encoding="utf-8")
+        (self.root / "unlisted-opinion.md").write_text("UNLISTED SECRET", encoding="utf-8")
+        result = self.review(article="exchange.md", request="request.txt")
+        self.assertEqual(result["status"], "succeeded", result)
+        self.assertTrue(result["inputs_unchanged"])
+        self.assertIn(exchange.strip(), result["review_text"])
+        row = self.row(result["task_id"])
+        self.assertNotIn("unlisted-opinion.md", json.loads(row["read_scope"]))
+        prompt = (self.root / ".aiq/tasks" / result["task_id"] / "prompt.md").read_text(encoding="utf-8")
+        self.assertNotIn("不讀入口自己的意見", prompt)
+        self.assertIn("不另讀未列為本輪素材", prompt)
+        self.assertEqual((self.root / "exchange.md").read_text(encoding="utf-8"), exchange)
+
     def test_invalid_inputs_block_before_any_cli_probe(self):
         (self.root / "bad.md").write_bytes(b"\xff\x00")
         (self.root / "empty.txt").write_text("  ", encoding="utf-8")
